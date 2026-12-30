@@ -115,6 +115,10 @@ different suites remain separate cases. Bare method names resolve to all same-na
   changes still follow normal selection. The plan explains this host-only
   scope; it does not claim that host-side tests passed. Other CI checks remain
   required, and no arbitrary guest case is used to validate selection logic.
+* Changes limited to ``lisa/runners/lisa_runner.py`` also produce
+  ``not_required`` for guest execution. Guest tests cannot directly validate
+  runner scheduling behavior; runner selftests and other host-side CI checks
+  remain required. Mixed runner and guest-code changes follow normal selection.
 * Known non-Azure suites (including OpenVMM/MSHV host coverage), and cases whose
   registered platform requirement excludes Azure, produce ``manual_required``.
   The plan contains suite-qualified ``recommendations`` with platform/host

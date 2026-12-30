@@ -156,6 +156,19 @@ def get_change_scope(changed_files: str) -> Tuple[bool, bool]:
     return has_framework_changes, has_testsuite_changes
 
 
+def has_only_host_runner_changes(changed_files: str) -> bool:
+    """Return True when the only relevant code change is LISA runner scheduling."""
+    relevant = {
+        _normalize_repo_path(path)
+        for path in changed_files.splitlines()
+        if any(
+            pattern.match(_normalize_repo_path(path))
+            for pattern in RELEVANT_CHANGE_PATTERNS
+        )
+    }
+    return relevant == {"lisa/runners/lisa_runner.py"}
+
+
 def has_only_unsupported_platform_changes(changed_files: str) -> bool:
     """Return True when all relevant changed files are non-Azure platform code."""
     relevant_files: List[str] = []
@@ -668,6 +681,35 @@ def has_only_host_selection_changes(
         ):
             return False
     return True
+
+
+def no_guest_validation_reason(
+    repo_root: Path, changed_files: str, diff: str
+) -> Optional[str]:
+    """Return why guest validation is inapplicable, or None when selection is needed."""
+    host_selection_only = has_only_host_selection_changes(
+        repo_root, changed_files, diff
+    )
+    host_runner_only = has_only_host_runner_changes(changed_files)
+    if not (
+        not has_relevant_code_changes(changed_files)
+        or has_only_comment_changes(diff)
+        or host_selection_only
+        or host_runner_only
+    ):
+        return None
+    if host_selection_only:
+        return (
+            "Only host-side testcase-selection logic changed. "
+            "Guest validation is not required; host-side CI checks still apply."
+        )
+    if host_runner_only:
+        return (
+            "Only LISA runner scheduling code changed. Guest tests cannot directly "
+            "validate this host-side behavior; runner selftests and other host-side "
+            "CI checks remain required."
+        )
+    return "No remaining guest-code changes. Guest validation is not required."
 
 
 def _extract_tool_imports(tree: ast.AST) -> Dict[str, str]:
@@ -2627,22 +2669,10 @@ def main() -> None:
     changed_files, diff, method_changes = filter_removed_test_cases(
         repo_root, changed_files, diff
     )
-    host_selection_only = has_only_host_selection_changes(
-        repo_root, changed_files, diff
-    )
-    if (
-        not has_relevant_code_changes(changed_files)
-        or has_only_comment_changes(diff)
-        or host_selection_only
-    ):
-        reason = (
-            "Only host-side testcase-selection logic changed. "
-            "Guest validation is not required; host-side CI checks still apply."
-            if host_selection_only
-            else "No remaining guest-code changes. Guest validation is not required."
-        )
-        print(reason)
-        write_outputs([], [], "", output_file, no_guest_reason=reason)
+    no_guest_reason = no_guest_validation_reason(repo_root, changed_files, diff)
+    if no_guest_reason:
+        print(no_guest_reason)
+        write_outputs([], [], "", output_file, no_guest_reason=no_guest_reason)
         return
 
     has_framework_changes, has_testsuite_changes = get_change_scope(changed_files)
