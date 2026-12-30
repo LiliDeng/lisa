@@ -48,6 +48,8 @@ Selection rules
   ``self`` in ``before_case``. In-file Tool subclasses are traced to their
   ancestors and consuming Tools; an override change is not attributed to an
   unrelated Tool simply because both classes occupy the same file.
+  When a changed module-level helper has no class-scoped Tool mapping, known
+  Tool subclasses in that file retain conservative file-level coverage.
   For each Tool obligation, known Azure suites are preferred over dedicated
   host suites when both have mapped callers. Direct edits to a host suite still
   retain that suite's own validation obligations.
@@ -59,13 +61,17 @@ Selection rules
   change guarded by RAM exceeding free OS-disk space cannot be validated by
   an arbitrary small VM. These plans emit no executable groups; reviewers must
   configure and verify the guarded path before running dedicated validation.
+  Guard analysis follows helper-call chains and retains the negated conditions
+  preceding an ``elif``. Mixed OS/runtime guards require manual validation;
+  an OS match alone does not establish that the runtime prerequisite is met.
 * OS implementation changes follow public OS wrappers and in-file test helpers
   to find direct test callers. For example, changing ``Suse._update_packages``
   recalls tests that call ``node.os.update_packages``, rather than treating the
   OS change as an unrelated smoke-test request.
-* The selector uses ``Suite.method`` identifiers throughout discovery, model
-  selection, metadata lookup and execution. Equal method names in different
-  suites remain separate cases. Bare method names resolve to all same-named
+* The selector uses the registered suite metadata name in ``Suite.method``
+identifiers throughout discovery, model selection, metadata lookup and
+execution, including suite names containing spaces. Equal method names in
+different suites remain separate cases. Bare method names resolve to all same-named
   candidates instead of raising an ambiguity error. A suite-qualified selection
   retains that exact case; it does not automatically expand to other suites'
   same-named methods. Bare names resolve to candidate identities and are subject

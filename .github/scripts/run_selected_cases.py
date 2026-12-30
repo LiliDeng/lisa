@@ -311,14 +311,20 @@ def execute_group(
     return outcomes
 
 
+def _valid_case_name(name: Any) -> bool:
+    if not isinstance(name, str) or "\n" in name:
+        return False
+    suite, separator, method = name.rpartition(".")
+    return bool(separator and suite.strip() and re.fullmatch(r"[A-Za-z_]\w*", method))
+
+
 def validate_groups(groups: List[Dict[str, Any]], repo_root: Path) -> None:
     catalog = reviewed_images(repo_root)
     for group in groups:
         if group["marketplace_image"] not in catalog:
             raise ValueError("Validation image is not in the reviewed catalog.")
         if not group["cases"] or any(
-            not isinstance(name, str) or not re.fullmatch(r"\w+\.\w+", name)
-            for name in group["cases"]
+            not _valid_case_name(name) for name in group["cases"]
         ):
             raise ValueError("Invalid or empty validation case list.")
         if not set(group["required_cases"]).issubset(group["cases"]):

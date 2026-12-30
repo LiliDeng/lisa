@@ -39,9 +39,7 @@ def _guards(node: ast.AST, parents: Dict[ast.AST, ast.AST]) -> Iterator[ast.expr
         if isinstance(parent, ast.If):
             if node in parent.body:
                 yield parent.test
-            elif node is not parent.test and (
-                parent.orelse != [node] or not isinstance(node, ast.If)
-            ):
+            elif node in parent.orelse:
                 yield ast.UnaryOp(op=ast.Not(), operand=parent.test)
         node = parent
 
@@ -71,6 +69,100 @@ def _implementation_guards(
     return guards
 
 
+def _enclosing_function(node: ast.AST, parents: Dict[ast.AST, ast.AST]) -> ast.AST:
+    parent = parents.get(node)
+    while parent is not None:
+        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return parent
+        parent = parents.get(parent)
+    return node
+
+
+def _tool_aliases(method: ast.FunctionDef) -> Dict[str, str]:
+    aliases: Dict[str, str] = {}
+    for node in ast.walk(method):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        tool = _retrieved_tool(node.value) if node.value is not None else ""
+        if tool:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            aliases.update({ast.unparse(target): tool for target in targets})
+    return aliases
+
+
+def _helper_context_source(
+    guards: List[ast.expr],
+    chain: List[ast.FunctionDef],
+    helpers: Dict[str, ast.FunctionDef],
+) -> str:
+    context_methods = list(chain[1:])
+    for guard in guards:
+        for call in ast.walk(guard):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "self"
+                and call.func.attr in helpers
+            ):
+                helper = helpers[call.func.attr]
+                if helper not in context_methods:
+                    context_methods.append(helper)
+    return "\n\n".join(ast.unparse(helper) for helper in context_methods)
+
+
+def _trace_guarded_calls(
+    owner: ast.ClassDef,
+    method: ast.FunctionDef,
+    helpers: Dict[str, ast.FunctionDef],
+    methods: Dict[str, Set[str]],
+    parents: Dict[ast.AST, ast.AST],
+    chain: List[ast.FunctionDef],
+    inherited_guards: List[ast.expr],
+    active: Set[ast.FunctionDef],
+    result: List[Tuple[str, ast.expr, str]],
+) -> None:
+    if method in active:
+        return
+    active.add(method)
+    aliases = _tool_aliases(method)
+    for node in ast.walk(method):
+        if (
+            not isinstance(node, ast.Call)
+            or not isinstance(node.func, ast.Attribute)
+            or _enclosing_function(node, parents) is not method
+        ):
+            continue
+        receiver = node.func.value
+        tool = (
+            owner.name
+            if isinstance(receiver, ast.Name) and receiver.id == "self"
+            else _retrieved_tool(receiver) or aliases.get(ast.unparse(receiver), "")
+        )
+        guards = list(dict.fromkeys(inherited_guards + list(_guards(node, parents))))
+        if tool in methods.get(node.func.attr, set()):
+            helper_source = _helper_context_source(guards, chain, helpers)
+            caller = " -> ".join(f"{owner.name}.{item.name}" for item in chain)
+            result.extend((caller, guard, helper_source) for guard in guards)
+        if (
+            isinstance(receiver, ast.Name)
+            and receiver.id == "self"
+            and node.func.attr in helpers
+        ):
+            _trace_guarded_calls(
+                owner,
+                helpers[node.func.attr],
+                helpers,
+                methods,
+                parents,
+                chain + [helpers[node.func.attr]],
+                guards,
+                active,
+                result,
+            )
+    active.remove(method)
+
+
 def _guarded_calls(
     owner: ast.ClassDef,
     methods: Dict[str, Set[str]],
@@ -81,40 +173,9 @@ def _guarded_calls(
         node.name: node for node in owner.body if isinstance(node, ast.FunctionDef)
     }
     for method in helpers.values():
-        aliases: Dict[str, str] = {}
-        for node in ast.walk(method):
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-                continue
-            tool = _retrieved_tool(node.value) if node.value is not None else ""
-            if tool:
-                targets = (
-                    node.targets if isinstance(node, ast.Assign) else [node.target]
-                )
-                aliases.update({ast.unparse(target): tool for target in targets})
-        for node in ast.walk(method):
-            if not isinstance(node, ast.Call) or not isinstance(
-                node.func, ast.Attribute
-            ):
-                continue
-            receiver = node.func.value
-            tool = (
-                owner.name
-                if isinstance(receiver, ast.Name) and receiver.id == "self"
-                else _retrieved_tool(receiver) or aliases.get(ast.unparse(receiver), "")
-            )
-            if tool not in methods.get(node.func.attr, set()):
-                continue
-            for guard in _guards(node, parents):
-                helper_source = "\n".join(
-                    ast.unparse(helpers[call.func.attr])
-                    for call in ast.walk(guard)
-                    if isinstance(call, ast.Call)
-                    and isinstance(call.func, ast.Attribute)
-                    and isinstance(call.func.value, ast.Name)
-                    and call.func.value.id == "self"
-                    and call.func.attr in helpers
-                )
-                result.append((f"{owner.name}.{method.name}", guard, helper_source))
+        _trace_guarded_calls(
+            owner, method, helpers, methods, parents, [method], [], set(), result
+        )
     return result
 
 

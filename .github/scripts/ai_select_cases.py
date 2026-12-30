@@ -392,6 +392,24 @@ def _decorator_name(node: ast.AST) -> str:
     return ""
 
 
+def _suite_display_name(node: ast.ClassDef) -> str:
+    for decorator in node.decorator_list:
+        if (
+            not isinstance(decorator, ast.Call)
+            or _decorator_name(decorator) != "TestSuiteMetadata"
+        ):
+            continue
+        for keyword in decorator.keywords:
+            if (
+                keyword.arg == "name"
+                and isinstance(keyword.value, ast.Constant)
+                and isinstance(keyword.value.value, str)
+                and keyword.value.value
+            ):
+                return keyword.value.value
+    return node.name
+
+
 def _test_case_methods(
     tree: ast.Module,
 ) -> Dict[Tuple[str, str], Union[ast.FunctionDef, ast.AsyncFunctionDef]]:
@@ -888,6 +906,31 @@ def extract_changed_tool_names(
         lines = _changed_lines_for_file(repo_root, changed_path, changed_lines_by_file)
         impact = tool_change_impact(tree, lines)
         changed_tools.update(impact.tools & known_tools)
+        if not impact.tools:
+            classes = {
+                node.name: node for node in tree.body if isinstance(node, ast.ClassDef)
+            }
+            bases = {
+                name: {
+                    base.id if isinstance(base, ast.Name) else base.attr
+                    for base in owner.bases
+                    if isinstance(base, (ast.Name, ast.Attribute))
+                }
+                for name, owner in classes.items()
+            }
+            tool_classes = {"Tool"}
+            while True:
+                derived = {name for name in classes if bases[name] & tool_classes}
+                if derived <= tool_classes:
+                    break
+                tool_classes.update(derived)
+            fallback = (tool_classes - {"Tool"}) & known_tools
+            if fallback:
+                print(
+                    f"No scoped Tool mapping for {changed_path}; "
+                    f"using file-level fallback: {sorted(fallback)}"
+                )
+                changed_tools.update(fallback)
         if impact.tools and not impact.tools & known_tools:
             raise ValueError(
                 f"No testcase Tool mapping for {changed_path}: "
@@ -905,6 +948,16 @@ def list_test_cases(
     results: List[Tuple[str, str, str, int, Tuple[str, ...], Tuple[str, ...]]] = []
     for f in sorted(base_dir.rglob("*.py")):
         lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
+        try:
+            tree = ast.parse("\n".join(lines))
+        except SyntaxError:
+            suite_names = {}
+        else:
+            suite_names = {
+                node.name: _suite_display_name(node)
+                for node in tree.body
+                if isinstance(node, ast.ClassDef)
+            }
         case_tools_by_line = _extract_case_tools_by_line(lines)
         area = ""
         in_suite_meta = False
@@ -915,7 +968,7 @@ def list_test_cases(
         for line_no, line in enumerate(lines, start=1):
             suite_match = re.match(r"class (\w+)", line)
             if suite_match:
-                suite_name = suite_match.group(1)
+                suite_name = suite_names.get(suite_match.group(1), suite_match.group(1))
             if "@TestSuiteMetadata" in line:
                 in_suite_meta = True
             if in_suite_meta:
@@ -1026,7 +1079,9 @@ def _get_test_method_changes(
                     _decorator_name(decorator) == "TestCaseMetadata"
                     for decorator in child.decorator_list
                 ):
-                    modified_test_cases.append(f"{node.name}.{method_name}")
+                    modified_test_cases.append(
+                        f"{_suite_display_name(node)}.{method_name}"
+                    )
 
     return modified_test_cases, shared_method_changed
 
@@ -1710,7 +1765,7 @@ def parse_ai_response(response: str) -> List[str]:
     valid: List[str] = []
     for item in parsed:
         if isinstance(item, str) and re.fullmatch(
-            r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)?", item
+            r"[A-Za-z0-9_]+(?: [A-Za-z0-9_]+)*(?:\.[A-Za-z0-9_]+)?", item
         ):
             valid.append(item)
         else:
@@ -2150,12 +2205,12 @@ def _case_validation_requirements(source: ast.Module) -> Dict[str, Tuple[str, ..
 
 
 def _os_guarded_path(node: ast.AST, parents: Dict[ast.AST, ast.AST]) -> bool:
-    from validation_plan import _os_names
+    from validation_plan import _is_pure_os_guard
 
     while node in parents:
         node = parents[node]
         if isinstance(node, ast.If):
-            if not _os_names(node.test):
+            if not _is_pure_os_guard(node.test):
                 return False
         elif isinstance(
             node,
@@ -2350,7 +2405,7 @@ def testsuite_coverage(
                     f"Cannot prove caller equivalence for {path}:{key}; "
                     "retaining callers."
                 )
-                mandatory.extend(matching or candidates)
+                mandatory.extend(candidates)
             else:
                 obligations[f"Changed shared testsuite path {path}:{key}"] = matching
     if not mandatory and not obligations and related:
@@ -2529,6 +2584,23 @@ def recover_changed_lines(
             if (repo_root / path).is_file() and not changed_lines[path]:
                 raise ValueError(f"No diff locations for changed Python file {path}.")
     return changed_lines
+
+
+def _merge_selected_and_required_cases(
+    selected: List[str],
+    required: List[str],
+    shared_obligations: Dict[str, List[str]],
+) -> List[str]:
+    shared_callers = set(chain.from_iterable(shared_obligations.values()))
+    preserved_shared = [
+        name for name in selected if name in shared_callers and name not in required
+    ]
+    if preserved_shared:
+        print(
+            "Preserving AI-selected shared callers for their selected behavior: "
+            f"{preserved_shared}"
+        )
+    return list(dict.fromkeys(required + selected))
 
 
 def main() -> None:
@@ -2777,11 +2849,8 @@ def main() -> None:
         os_obligations,
         shared_obligations,
     )
-    shared_callers = set(chain.from_iterable(shared_obligations.values()))
-    validated = list(
-        dict.fromkeys(
-            required_cases + [name for name in validated if name not in shared_callers]
-        )
+    validated = _merge_selected_and_required_cases(
+        validated, required_cases, shared_obligations
     )
     if not validated:
         raise ValueError(
